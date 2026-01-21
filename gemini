@@ -1,0 +1,213 @@
+// Gemini AI Query Fan-Out Detection for Screaming Frog (FR + robust output)
+// IMPORTANT: Avoid exposing API keys in shared scripts.
+const apiKey = 'MET_TA_CLE_ICITTE';
+
+// ---------- Helpers ----------
+function safeText(el) {
+  return (el && el.textContent ? el.textContent : '').replace(/\s+/g, ' ').trim();
+}
+
+function extractSemanticChunks() {
+  const chunks = [];
+
+  const title = (document.title || '').trim();
+  const h1 = safeText(document.querySelector('h1'));
+
+  if (title || h1) {
+    chunks.push({
+      type: 'primary_topic',
+      content: `${title} ${h1}`.trim().substring(0, 220)
+    });
+  }
+
+  // Include H4 too; increase capture a bit but keep under control
+  const headings = document.querySelectorAll('h2, h3, h4');
+  headings.forEach(heading => {
+    const headingText = safeText(heading);
+    let sibling = heading.nextElementSibling;
+    let sectionContent = '';
+
+    // stop at next major heading
+    while (sibling && !['H1', 'H2', 'H3', 'H4'].includes(sibling.tagName)) {
+      const t = safeText(sibling);
+      if (t) sectionContent += ' ' + t;
+      sibling = sibling.nextElementSibling;
+    }
+
+    sectionContent = sectionContent.replace(/\s+/g, ' ').trim();
+    if (headingText && sectionContent.length > 40) {
+      chunks.push({
+        type: 'section',
+        heading: headingText.substring(0, 120),
+        content: sectionContent.substring(0, 700)
+      });
+    }
+  });
+
+  // Lists / FAQs – grab a bit more, but cap count
+  const lists = document.querySelectorAll('ul, ol');
+  let listCount = 0;
+  lists.forEach(list => {
+    if (listCount >= 6) return;
+    if (list.children && list.children.length > 2) {
+      const items = Array.from(list.children)
+        .map(li => safeText(li))
+        .filter(Boolean)
+        .slice(0, 10);
+      if (items.length >= 3) {
+        chunks.push({
+          type: 'list',
+          content: items.join(' | ').substring(0, 500)
+        });
+        listCount++;
+      }
+    }
+  });
+
+  // Schema.org data (light)
+  const schemas = document.querySelectorAll('script[type="application/ld+json"]');
+  let schemaCount = 0;
+  schemas.forEach(schema => {
+    if (schemaCount >= 3) return;
+    try {
+      const data = JSON.parse(schema.textContent);
+      const t = data && (data['@type'] || (data['@graph'] && data['@graph'][0] && data['@graph'][0]['@type']));
+      if (t) {
+        const compact = JSON.stringify(data);
+        chunks.push({
+          type: 'structured_data',
+          content: `Type:${t} ${compact.substring(0, 450)}`
+        });
+        schemaCount++;
+      }
+    } catch (e) {}
+  });
+
+  // Optional fallback body (short)
+  const mainBody = document.querySelector('main, article, .post-content, #content');
+  if (mainBody) {
+    const bodyText = safeText(mainBody);
+    // Only include if page has very little structure
+    if (bodyText.length > 400 && chunks.length < 10) {
+      chunks.push({
+        type: 'full_body_fallback',
+        content: bodyText.substring(0, 1200)
+      });
+    }
+  }
+
+  // Hard cap chunks to control prompt size
+  return chunks.slice(0, 22);
+}
+
+function joinAllParts(candidate) {
+  const parts = candidate?.content?.parts || [];
+  return parts.map(p => p.text || '').join('\n').trim();
+}
+
+// ---------- Main ----------
+try {
+  const url = window.location.href;
+  const chunks = extractSemanticChunks();
+
+  // Compact chunks to reduce tokens
+  const chunksCompact = JSON.stringify(chunks);
+
+  // Prompt in French + JSON-only output
+  const prompt = `Vous êtes un expert SEO/GEO.
+Répondez UNIQUEMENT en français.
+Retournez UNIQUEMENT un JSON valide (aucun texte autour).
+
+Contexte: on simule un "query fan-out" (décomposition d'une requête) à partir du contenu d'une page.
+
+URL: ${url}
+
+CHUNKS SÉMANTIQUES (JSON):
+${chunksCompact}
+
+Tâches:
+1) Déduisez le sujet principal (primary_topic) de la page.
+2) Générer exactement 30 requêtes "fan_out" diversifiées.
+   - Répartition:
+     - 10 informationnelles
+     - 6 comparatives / alternatives
+     - 6 transactionnelles / commerciales
+     - 4 locales / géolocalisées (ajouter une ville/province générique si non indiqué, ex: "Montréal", "Québec", "Canada")
+     - 4 problèmes / objections / dépannage
+   - Chaque requête doit être différente (pas de reformulations trop proches).
+   - Pour 8 requêtes au total, ajoutez une variante FR-Canada "query_qc" quand pertinent.
+3) Pour chaque requête, évaluer coverage: "Oui" | "Partiel" | "Non" selon les chunks.
+4) Ajouter un champ "gap" (1 phrase courte) si coverage = Partiel ou Non, sinon gap = "".
+5) Calculer coverage_score.
+
+Schéma JSON EXACT à respecter:
+{
+  "primary_topic": "…",
+  "fan_out": [
+    { "query": "…", "query_qc": "…", "intent": "info|comparatif|transactionnel|local|probleme", "coverage": "Oui|Partiel|Non", "gap": "…" }
+  ],
+  "coverage_score": { "covered_yes": 0, "covered_partial": 0, "covered_no": 0 },
+  "recommendations": ["…","…","…"]
+}`;
+
+  const requestData = {
+    contents: [{ parts: [{ text: prompt }] }],
+    generationConfig: {
+      temperature: 0.6,
+      topK: 40,
+      topP: 0.95,
+      maxOutputTokens: 4096
+    }
+  };
+
+  const xhr = new XMLHttpRequest();
+  xhr.open(
+    'POST',
+    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
+    false
+  );
+  xhr.setRequestHeader('Content-Type', 'application/json');
+  xhr.send(JSON.stringify(requestData));
+
+  if (xhr.status !== 200) {
+    return seoSpider.error(`API Error: ${xhr.status} - ${xhr.responseText?.substring(0, 250)}`);
+  }
+
+  const response = JSON.parse(xhr.responseText);
+  const candidate = response?.candidates?.[0];
+
+  if (!candidate?.content) {
+    return seoSpider.error('Invalid Gemini response: missing candidate content');
+  }
+
+  // IMPORTANT: join ALL parts
+  let analysisText = joinAllParts(candidate);
+
+  // If model returned code fences, strip them (common)
+  analysisText = analysisText.replace(/```json\s*/g, '').replace(/```\s*$/g, '').trim();
+
+  // Validate JSON (best-effort). If invalid, still return raw text for debugging.
+  let parsed = null;
+  try {
+    parsed = JSON.parse(analysisText);
+  } catch (e) {}
+
+  // Add chunking summary (outside JSON) only if you want visibility.
+  const summary =
+    `\n\n=== CONTENT CHUNKING SUMMARY ===\n` +
+    `• Primary Topic Chunks: ${chunks.filter(c => c.type === 'primary_topic').length}\n` +
+    `• Section Chunks: ${chunks.filter(c => c.type === 'section').length}\n` +
+    `• List/FAQ Chunks: ${chunks.filter(c => c.type === 'list').length}\n` +
+    `• Structured Data: ${chunks.filter(c => c.type === 'structured_data').length > 0 ? 'Yes' : 'No'}\n` +
+    `• Fallback Body Chunk: ${chunks.some(c => c.type === 'full_body_fallback') ? 'Yes' : 'No'}\n` +
+    `• Total Semantic Chunks: ${chunks.length}`;
+
+  // If you want ONLY JSON in SF cell (less truncation risk), return just analysisText.
+  // return seoSpider.data(analysisText);
+
+  // Otherwise return JSON + summary
+  return seoSpider.data(analysisText + summary);
+
+} catch (error) {
+  return seoSpider.error(`Error: ${error.toString()}`);
+}
